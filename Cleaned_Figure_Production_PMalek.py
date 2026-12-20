@@ -111,6 +111,8 @@ import requests
 import xarray as xr
 from botocore import UNSIGNED
 from botocore.client import Config
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import BoundaryNorm
 from matplotlib.gridspec import GridSpec
 from metpy.io import Level2File
 from metpy.plots import ctables
@@ -138,7 +140,11 @@ KBBX_LAT, KBBX_LON = 39.4961, -121.6317  # map centre (overwritten by radar file
 # Map extents as (radar centre +/- degrees), matching the thesis figures
 RADAR_HALF_WIDTH = 4.0
 REGIONAL_HALF_WIDTH = 12.0
-IVT_EXTENT = [-170.25, -105.75, 15.5, 65.5]   # lon_min, lon_max, lat_min, lat_max
+# lon_min, lon_max, lat_min, lat_max. Square (61.5 deg x 61.5 deg) so the IVT
+# panel is the same size as the other square panels without distorting the
+# map. Same centre as the thesis domain (-170.25..-105.75, 15.5..65.5),
+# covering all of its latitudes and all but 1.5 deg of longitude on each side.
+IVT_EXTENT = [-168.75, -107.25, 13.0, 74.5]
 
 # Rows to draw, top to bottom. Remove one (e.g. "tadv850") for a 4 x 4 figure.
 ROWS = ["radar", "ivt", "t850", "slp", "tadv850"]
@@ -186,10 +192,8 @@ STYLE = {
                     label="Degrees/hr", title="850 hPa\nTemperature Advection"),
 }
 PANEL_SIZE = 6          # inches per map panel
-# Extra space under the IVT row for its horizontal colorbar (x panel height).
-# The wide IVT maps are pinned to the top of their slots, which already
-# leaves room below; raise this if the colorbar labels touch the next row.
-IVT_GAP_RATIO = 0.0
+# Space under the IVT row for its horizontal colorbar (x panel height).
+IVT_GAP_RATIO = 0.20
 LETTER_SIZE = 30
 TITLE_SIZE = 22
 DPI = 200
@@ -259,6 +263,11 @@ def load_reflectivity(when):
     site, obj = first_scan_in_hour(when)
     if obj is None:
         return None
+    return read_scan(site, obj)
+
+
+def read_scan(site, obj):
+    """Read one Level II S3 object into a lat/lon reflectivity dict."""
     f = Level2File(io.BytesIO(obj.get()["Body"].read()))
     sweep = f.sweeps[0]
     az = np.array([ray[0].az_angle for ray in sweep])
@@ -356,6 +365,28 @@ def regional_extent(centre):
             lat - REGIONAL_HALF_WIDTH, lat + REGIONAL_HALF_WIDTH]
 
 
+# Fixed colour scales. Every field is coloured with, and every colorbar is
+# built from, these norms - never from the data - so colours and colorbars
+# are identical in every panel and every GIF frame. (Matplotlib's line
+# contours otherwise drop levels outside the data range, which changed the
+# IVT colours and colorbar from hour to hour.)
+EXTEND = {"ivt": "max", "wind250": "max", "t850": "both", "slp": "both", "tadv850": "both"}
+
+
+def scale(key):
+    """(norm, cmap) for a STYLE key or 'radar'."""
+    if key == "radar":
+        norm, cmap = ctables.registry.get_with_steps("NWSReflectivity", 5, 5)
+        return norm, cmap
+    cmap = plt.get_cmap(STYLE[key]["cmap"])
+    return BoundaryNorm(STYLE[key]["levels"], cmap.N, extend=EXTEND[key]), cmap
+
+
+def fixed_mappable(key):
+    norm, cmap = scale(key)
+    return ScalarMappable(norm=norm, cmap=cmap)
+
+
 def draw_radar(ax, radar, centre, when):
     lat, lon = centre
     base_map(ax, [lon - RADAR_HALF_WIDTH, lon + RADAR_HALF_WIDTH,
@@ -363,60 +394,69 @@ def draw_radar(ax, radar, centre, when):
     if radar is None:
         ax.set_title(when.strftime("%Y-%m-%d %H:%M"), fontsize=TITLE_SIZE, fontweight="bold")
         missing(ax, "No radar scan")
-        return None
-    norm, cmap = ctables.registry.get_with_steps("NWSReflectivity", 5, 5)
-    m = ax.pcolormesh(radar["lon"], radar["lat"], radar["ref"], cmap=cmap,
-                      norm=norm, transform=PROJ, shading="auto", zorder=4)
+        return False
+    norm, cmap = scale("radar")
+    ax.pcolormesh(radar["lon"], radar["lat"], radar["ref"], cmap=cmap,
+                  norm=norm, transform=PROJ, shading="auto", zorder=4)
     title = radar["time"].strftime("%Y-%m-%d %H:%M")
     if radar["site"] != RADAR_SITES[0]:
         title += f" ({radar['site']})"
     ax.set_title(title, fontsize=TITLE_SIZE, fontweight="bold")
-    return m
+    return True
 
 
 def draw_ivt(ax, fld):
+    """Returns (has_wind250, has_ivt)."""
     base_map(ax, IVT_EXTENT)
-    ax.set_anchor("N")   # top-align so the colorbar fits in the slot's spare height
     label_box(ax, STYLE["ivt"]["title"])
-    bg = line = None
     if "wind250" in fld:
-        s = STYLE["wind250"]
-        bg = ax.contourf(fld["slv_lon"], fld["slv_lat"], fld["wind250"],
-                         levels=s["levels"], cmap=s["cmap"], extend="max",
-                         transform=PROJ)
+        norm, cmap = scale("wind250")
+        ax.contourf(fld["slv_lon"], fld["slv_lat"], fld["wind250"],
+                    levels=STYLE["wind250"]["levels"], norm=norm, cmap=cmap,
+                    extend=EXTEND["wind250"], transform=PROJ)
     if "ivt" in fld:
-        s = STYLE["ivt"]
-        line = ax.contour(fld["lon"], fld["lat"], fld["ivt"], levels=s["levels"],
-                          cmap=s["cmap"], linewidths=2, transform=PROJ, zorder=4)
+        norm, cmap = scale("ivt")
+        ax.contour(fld["lon"], fld["lat"], fld["ivt"], levels=STYLE["ivt"]["levels"],
+                   norm=norm, cmap=cmap, linewidths=2, transform=PROJ, zorder=4)
     else:
         missing(ax, "IVT file missing")
-    return bg, line
+    return "wind250" in fld, "ivt" in fld
 
 
 def draw_filled(ax, fld, key, extent, vectors=False):
+    """Returns True if the field was drawn."""
     s = STYLE[key]
     base_map(ax, extent)
     label_box(ax, s["title"])
     if key not in fld:
         missing(ax, "slv_Nx file missing")
-        return None
-    m = ax.contourf(fld["slv_lon"], fld["slv_lat"], fld[key], levels=s["levels"],
-                    cmap=s["cmap"], extend="both", transform=PROJ, alpha=0.9)
+        return False
+    norm, cmap = scale(key)
+    ax.contourf(fld["slv_lon"], fld["slv_lat"], fld[key], levels=s["levels"],
+                norm=norm, cmap=cmap, extend=EXTEND[key], transform=PROJ, alpha=0.9)
     if vectors:
         ax.quiver(fld["slv_lon"], fld["slv_lat"], fld["u10"], fld["v10"],
                   transform=PROJ, regrid_shape=20, zorder=4)
-    return m
+    return True
 
 
-def add_colorbar(fig, ax, mappable, label, horizontal=False):
+def add_colorbar(fig, ax, key, label, horizontal=False):
+    """Colorbar for STYLE key (or 'radar') from its fixed scale, not the data."""
     # Inset axes are positioned in the map's own axes coordinates, so the bar
     # follows the drawn (aspect-locked) map rather than its GridSpec slot.
     if horizontal:
-        cax = ax.inset_axes([0.0, -0.10, 1.0, 0.05])
-        cb = fig.colorbar(mappable, cax=cax, orientation="horizontal")
+        cax = ax.inset_axes([0.0, -0.09, 1.0, 0.045])
     else:
         cax = ax.inset_axes([1.03, 0.0, 0.05, 1.0])
-        cb = fig.colorbar(mappable, cax=cax)
+    cb = fig.colorbar(fixed_mappable(key), cax=cax,
+                      orientation="horizontal" if horizontal else "vertical")
+    if key == "ivt":
+        # IVT is drawn as contour lines: show lines on a white bar
+        norm, cmap = scale(key)
+        levels = STYLE[key]["levels"]
+        cb.solids.set_alpha(0)
+        cax.set_facecolor("white")
+        cb.add_lines(levels, [cmap(norm(v)) for v in levels], [3] * len(levels))
     cb.set_label(label, fontsize=TITLE_SIZE * 0.8)
     cb.ax.tick_params(labelsize=TITLE_SIZE * 0.6)
 
@@ -447,21 +487,22 @@ def make_event_figure(event, hours):
             ax = fig.add_subplot(gs[grid_index[row], c], projection=PROJ)
             fld = fields[c]
             last = c == ncol - 1
+            # Colorbars come from fixed scales, so they are drawn whether or
+            # not the panel has data.
             if row == "radar":
-                m = draw_radar(ax, radars[c], centre, when)
-                if last and m is not None:
-                    add_colorbar(fig, ax, m, "Reflectivity (dBZ)")
+                draw_radar(ax, radars[c], centre, when)
+                if last:
+                    add_colorbar(fig, ax, "radar", "Reflectivity (dBZ)")
             elif row == "ivt":
-                bg, line = draw_ivt(ax, fld)
-                if last and bg is not None:
-                    add_colorbar(fig, ax, bg, STYLE["wind250"]["label"])
-                if last and line is not None:
-                    add_colorbar(fig, ax, line, STYLE["ivt"]["label"], horizontal=True)
+                draw_ivt(ax, fld)
+                if last:
+                    add_colorbar(fig, ax, "wind250", STYLE["wind250"]["label"])
+                    add_colorbar(fig, ax, "ivt", STYLE["ivt"]["label"], horizontal=True)
             else:
-                m = draw_filled(ax, fld, row, regional_extent(centre),
-                                vectors=(row == "t850"))
-                if last and m is not None:
-                    add_colorbar(fig, ax, m, STYLE[row]["label"])
+                draw_filled(ax, fld, row, regional_extent(centre),
+                            vectors=(row == "t850"))
+                if last:
+                    add_colorbar(fig, ax, row, STYLE[row]["label"])
             ax.text(0.03, 0.04, f"({next(letters)})", transform=ax.transAxes,
                     fontsize=LETTER_SIZE, fontweight="bold", zorder=7,
                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.7))
